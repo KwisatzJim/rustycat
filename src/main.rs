@@ -9,8 +9,12 @@ use clap::{Parser, ValueEnum};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Style, Theme, ThemeSet};
@@ -35,10 +39,7 @@ enum PagingChoice {
 
 enum Output {
     Stdout(io::BufWriter<io::Stdout>),
-    Pager {
-        child: Child,
-        stdin: Option<ChildStdin>,
-    },
+    Pager { stdin: ChildStdin, closed: bool },
 }
 
 impl Output {
@@ -46,7 +47,7 @@ impl Output {
         choice: PagingChoice,
         automatic_paging_available: bool,
         markdown_preview: bool,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, Option<Child>)> {
         let should_page = match choice {
             PagingChoice::Auto => automatic_paging_available,
             PagingChoice::Always => true,
@@ -62,39 +63,32 @@ impl Output {
             }
             match command.spawn() {
                 Ok(mut child) => {
-                    let stdin = child
-                        .stdin
-                        .take()
-                        .ok_or_else(|| io::Error::other("pager stdin was unavailable"))?;
-                    return Ok(Self::Pager {
-                        child,
-                        stdin: Some(stdin),
-                    });
+                    if let Some(stdin) = child.stdin.take() {
+                        return Ok((
+                            Self::Pager {
+                                stdin,
+                                closed: false,
+                            },
+                            Some(child),
+                        ));
+                    }
+                    stop_pager(&mut child);
+                    return Err(io::Error::other("pager stdin was unavailable"));
                 }
                 Err(_) if matches!(choice, PagingChoice::Auto) => {}
                 Err(error) => return Err(error),
             }
         }
 
-        Ok(Self::Stdout(io::BufWriter::new(io::stdout())))
+        Ok((Self::Stdout(io::BufWriter::new(io::stdout())), None))
     }
 
     fn is_pager(&self) -> bool {
         matches!(self, Self::Pager { .. })
     }
 
-    fn finish(mut self) -> io::Result<()> {
-        self.flush()?;
-        if let Self::Pager { child, stdin } = &mut self {
-            stdin.take();
-            let status = child.wait()?;
-            if !status.success() {
-                return Err(io::Error::other(format!(
-                    "pager exited with status {status}"
-                )));
-            }
-        }
-        Ok(())
+    fn pager_closed(&self) -> bool {
+        matches!(self, Self::Pager { closed: true, .. })
     }
 }
 
@@ -102,35 +96,58 @@ impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Stdout(stdout) => stdout.write(buf),
-            Self::Pager { stdin, .. } => write_to_pager(stdin, buf),
+            Self::Pager { stdin, closed } => observe_pager_pipe(stdin.write(buf), closed),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Stdout(stdout) => stdout.flush(),
-            Self::Pager { stdin, .. } => match stdin.as_mut().map(Write::flush) {
-                Some(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
-                    stdin.take();
-                    Ok(())
-                }
-                Some(result) => result,
-                None => Ok(()),
-            },
+            Self::Pager { stdin, closed } => observe_pager_pipe(stdin.flush(), closed),
         }
     }
 }
 
-fn write_to_pager(stdin: &mut Option<ChildStdin>, buf: &[u8]) -> io::Result<usize> {
-    let Some(writer) = stdin.as_mut() else {
-        return Ok(buf.len());
-    };
-    match writer.write(buf) {
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-            stdin.take();
-            Ok(buf.len())
+fn observe_pager_pipe<T>(result: io::Result<T>, closed: &mut bool) -> io::Result<T> {
+    if result
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+    {
+        *closed = true;
+    }
+    result
+}
+
+fn stop_pager(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[derive(Default)]
+struct RenderStatus(AtomicBool);
+
+impl RenderStatus {
+    fn fail(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn report(&self, message: impl std::fmt::Display) {
+        self.fail();
+        eprintln!("rcat: {message}");
+    }
+
+    fn report_output_error(&self, out: &Output, message: impl std::fmt::Display) {
+        if !out.pager_closed() {
+            self.report(message);
         }
-        result => result,
+    }
+
+    fn exit_code(&self) -> ExitCode {
+        if self.0.load(Ordering::Acquire) {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
     }
 }
 
@@ -247,7 +264,8 @@ fn main() -> ExitCode {
 
     let stdout_is_terminal = io::stdout().is_terminal();
     let terminal_supports_paging = stdout_is_terminal && paging_terminal_is_usable();
-    let mut out = match Output::start(args.paging, terminal_supports_paging, args.preview) {
+    let (mut out, pager) = match Output::start(args.paging, terminal_supports_paging, args.preview)
+    {
         Ok(output) => output,
         Err(error) => {
             eprintln!("rcat: failed to start pager: {error}");
@@ -255,6 +273,67 @@ fn main() -> ExitCode {
         }
     };
 
+    let Some(mut pager) = pager else {
+        let status = RenderStatus::default();
+        render_output(&args, &ss, &ts, stdout_is_terminal, &mut out, &status);
+        return status.exit_code();
+    };
+
+    let finish_context = if args.preview && args.files.is_empty() {
+        "failed to preview stdin"
+    } else {
+        "failed to finish output"
+    };
+    let status = Arc::new(RenderStatus::default());
+    let worker_status = Arc::clone(&status);
+    if let Err(error) = thread::Builder::new()
+        .name("rcat-render".into())
+        .spawn(move || {
+            // Publish any processing failure before closing the pipe and letting the pager see EOF.
+            if panic::catch_unwind(AssertUnwindSafe(|| {
+                render_output(
+                    &args,
+                    &ss,
+                    &ts,
+                    stdout_is_terminal,
+                    &mut out,
+                    &worker_status,
+                );
+            }))
+            .is_err()
+            {
+                worker_status.fail();
+            }
+        })
+    {
+        stop_pager(&mut pager);
+        status.report(format_args!("failed to start pager output: {error}"));
+        return status.exit_code();
+    }
+
+    // The renderer can be blocked reading stdin or a named pipe when the pager exits.
+    // Waiting on the pager independently leaves that read behind when this process exits.
+    match pager.wait() {
+        Ok(exit) if !exit.success() => status.report(format_args!(
+            "{finish_context}: pager exited with status {exit}"
+        )),
+        Err(error) => {
+            stop_pager(&mut pager);
+            status.report(format_args!("{finish_context}: {error}"));
+        }
+        Ok(_) => {}
+    }
+    status.exit_code()
+}
+
+fn render_output(
+    args: &Args,
+    ss: &SyntaxSet,
+    ts: &ThemeSet,
+    stdout_is_terminal: bool,
+    out: &mut Output,
+    status: &RenderStatus,
+) {
     let color_choice = if args.plain {
         ColorChoice::Never
     } else if args.force_color {
@@ -285,7 +364,6 @@ fn main() -> ExitCode {
         None
     };
 
-    let mut had_error = false;
     let mut line_number = 0;
 
     if args.files.is_empty() {
@@ -293,46 +371,34 @@ fn main() -> ExitCode {
         let mut input = stdin.lock();
 
         if args.preview {
-            if let Err(e) =
-                print_markdown_preview(&mut input, colorize, &mut out).and_then(|()| out.finish())
+            if let Err(error) =
+                print_markdown_preview(&mut input, colorize, out).and_then(|()| out.flush())
             {
-                eprintln!("rcat: failed to preview stdin: {e}");
-                return ExitCode::FAILURE;
+                status.report_output_error(out, format_args!("failed to preview stdin: {error}"));
             }
-            return ExitCode::SUCCESS;
+            return;
         }
 
-        if theme.is_none() {
-            if let Err(e) = print_plain_content(&mut input, args.number, &mut line_number, &mut out)
-            {
-                eprintln!("rcat: failed to process stdin: {e}");
-                return ExitCode::FAILURE;
-            }
-            if let Err(e) = out.finish() {
-                eprintln!("rcat: failed to finish output: {e}");
-                return ExitCode::FAILURE;
-            }
-            return ExitCode::SUCCESS;
+        let result = if let Some(theme) = theme {
+            let syntax = resolve_syntax(ss, None, args.language.as_deref());
+            print_highlighted_content(
+                &mut input,
+                syntax,
+                theme,
+                ss,
+                args.number,
+                &mut line_number,
+                out,
+            )
+        } else {
+            print_plain_content(&mut input, args.number, &mut line_number, out)
+        };
+        if let Err(error) = result {
+            status.report_output_error(out, format_args!("failed to process stdin: {error}"));
+        } else if let Err(error) = out.flush() {
+            status.report_output_error(out, format_args!("failed to finish output: {error}"));
         }
-
-        let syntax = resolve_syntax(&ss, None, args.language.as_deref());
-        if let Err(e) = print_highlighted_content(
-            &mut input,
-            syntax,
-            theme.expect("colorized output has a theme"),
-            &ss,
-            args.number,
-            &mut line_number,
-            &mut out,
-        ) {
-            eprintln!("rcat: failed to process stdin: {e}");
-            return ExitCode::FAILURE;
-        }
-        if let Err(e) = out.finish() {
-            eprintln!("rcat: failed to finish output: {e}");
-            return ExitCode::FAILURE;
-        }
-        return ExitCode::SUCCESS;
+        return;
     }
 
     let multiple = args.files.len() > 1;
@@ -344,9 +410,8 @@ fn main() -> ExitCode {
         } else {
             match File::open(path) {
                 Ok(file) => Box::new(BufReader::new(file)),
-                Err(e) => {
-                    eprintln!("rcat: {}: {e}", path.display());
-                    had_error = true;
+                Err(error) => {
+                    status.report(format_args!("{}: {error}", path.display()));
                     continue;
                 }
             }
@@ -363,53 +428,44 @@ fn main() -> ExitCode {
             } else {
                 writeln!(out, "==> {label} <==")
             };
-            if let Err(e) = result {
-                eprintln!("rcat: failed to write output: {e}");
-                return ExitCode::FAILURE;
+            if let Err(error) = result {
+                status.report_output_error(out, format_args!("failed to write output: {error}"));
+                return;
             }
         }
 
         let result = if args.preview {
-            print_markdown_preview(&mut input, colorize, &mut out)
+            print_markdown_preview(&mut input, colorize, out)
         } else if let Some(theme) = theme {
             let syntax_path = (!is_stdin).then_some(path.as_path());
-            let syntax = resolve_syntax(&ss, syntax_path, args.language.as_deref());
+            let syntax = resolve_syntax(ss, syntax_path, args.language.as_deref());
             print_highlighted_content(
                 &mut input,
                 syntax,
                 theme,
-                &ss,
+                ss,
                 args.number,
                 &mut line_number,
-                &mut out,
+                out,
             )
         } else {
-            print_plain_content(&mut input, args.number, &mut line_number, &mut out)
+            print_plain_content(&mut input, args.number, &mut line_number, out)
         };
-        if let Err(e) = result {
-            eprintln!("rcat: failed to write output: {e}");
-            return ExitCode::FAILURE;
+        if let Err(error) = result {
+            status.report_output_error(out, format_args!("failed to write output: {error}"));
+            return;
         }
 
-        let separator_result = if multiple && i + 1 != args.files.len() {
-            writeln!(out)
-        } else {
-            Ok(())
-        };
-        if let Err(e) = separator_result {
-            eprintln!("rcat: failed to write output: {e}");
-            return ExitCode::FAILURE;
+        if multiple && i + 1 != args.files.len() {
+            if let Err(error) = writeln!(out) {
+                status.report_output_error(out, format_args!("failed to write output: {error}"));
+                return;
+            }
         }
     }
 
-    if let Err(e) = out.finish() {
-        eprintln!("rcat: failed to finish output: {e}");
-        return ExitCode::FAILURE;
-    }
-    if had_error {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
+    if let Err(error) = out.flush() {
+        status.report_output_error(out, format_args!("failed to finish output: {error}"));
     }
 }
 
@@ -494,9 +550,7 @@ fn resolve_syntax<'a>(
         eprintln!("rcat: unknown language '{lang}', falling back to auto-detection");
     }
 
-    if let Some(p) = path
-        && let Ok(Some(syntax)) = ss.find_syntax_for_file(p)
-    {
+    if let Some(syntax) = path.and_then(|path| ss.find_syntax_for_file(path).ok().flatten()) {
         return syntax;
     }
 

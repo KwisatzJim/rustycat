@@ -283,3 +283,123 @@ fn forced_paging_sends_output_through_less() {
     assert!(output.status.success());
     assert_eq!(output.stdout, b"paged output\n");
 }
+
+#[cfg(unix)]
+fn stub_pager(temp: &TempDir, script: &[u8]) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let pager = temp.file("less", script);
+    fs::set_permissions(pager, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = rcat();
+    command.arg("--paging=always").env("PATH", &temp.0);
+    command
+}
+
+#[cfg(unix)]
+fn output_with_idle_input(command: &mut Command) -> std::process::Output {
+    use std::time::{Duration, Instant};
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start rcat");
+    // Keep the write end open until after rcat exits, even while waiting on its process.
+    let input = child.stdin.take().expect("piped input");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().expect("poll rcat").is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("rcat kept waiting on input after its pager exited");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(input);
+    child.wait_with_output().expect("read rcat output")
+}
+
+#[cfg(unix)]
+#[test]
+fn successful_pager_exit_does_not_wait_for_idle_input() {
+    let temp = TempDir::new();
+    for args in [
+        ["--plain"].as_slice(),
+        ["--color=always", "-"].as_slice(),
+        ["--preview", "--color=never"].as_slice(),
+    ] {
+        let mut command = stub_pager(&temp, b"#!/bin/sh\nexit 0\n");
+        let output = output_with_idle_input(command.args(args));
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_pager_exit_is_reported_with_idle_input() {
+    let temp = TempDir::new();
+    let mut command = stub_pager(&temp, b"#!/bin/sh\nexit 23\n");
+    let output = output_with_idle_input(command.arg("--plain"));
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("pager exited with status") && stderr.contains("23"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pager_exit_preserves_an_earlier_missing_file_error() {
+    let temp = TempDir::new();
+    // Wait for the next input's heading. The preceding file open has already failed at that point.
+    let mut command = stub_pager(&temp, b"#!/bin/sh\nIFS= read -r header || exit 6\nexit 0\n");
+    let output = output_with_idle_input(
+        command
+            .arg("--plain")
+            .arg(temp.0.join("missing.txt"))
+            .arg("-"),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing.txt"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("pager exited with status"));
+}
+
+#[cfg(unix)]
+#[test]
+fn successful_pager_does_not_mask_input_errors() {
+    let temp = TempDir::new();
+    let mut command = stub_pager(&temp, b"#!/bin/sh\n/bin/cat\n");
+    let mut child = command
+        .arg("--color=always")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start rcat");
+    child.stdin.take().unwrap().write_all(b"\xff\n").unwrap();
+    let output = child.wait_with_output().expect("read rcat output");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed to process stdin"));
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_pager_pipe_does_not_continue_to_later_files() {
+    let temp = TempDir::new();
+    let source = temp.file("large.txt", &vec![b'x'; 2 * 1024 * 1024]);
+    let mut command = stub_pager(
+        &temp,
+        b"#!/bin/sh\nIFS= read -r header || exit 6\nexec 0<&-\n/bin/sleep 1\n",
+    );
+    let output = output_with_idle_input(
+        command
+            .arg("--plain")
+            .arg(source)
+            .arg(temp.0.join("must-not-open.txt")),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}

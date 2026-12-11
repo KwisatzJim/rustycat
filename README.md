@@ -110,7 +110,8 @@ it through `less -RFX`. Short output exits the pager immediately, while output
 larger than one screen remains scrollable. Piped or redirected output never
 starts a pager automatically. Use `--paging=always` to force paging or
 `--paging=never` to disable it. If `less` is unavailable, automatic mode safely
-falls back to direct output.
+falls back to direct output. Exiting the pager also ends Rustycat if its input
+pipe is still open or waiting for more data.
 
 ### Integration with other tools
 
