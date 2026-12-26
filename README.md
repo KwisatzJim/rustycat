@@ -44,6 +44,9 @@ cargo build --release --locked
 
 The binary is produced at `target/release/rcat` (`rcat.exe` on Windows).
 
+GitHub Actions runs the tests with Rust 1.85.0 and Stable on every push and
+pull request. Stable also checks formatting and runs Clippy.
+
 ## Usage
 
 ```

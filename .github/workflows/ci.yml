@@ -8,6 +8,14 @@ permissions:
   contents: read
 
 jobs:
+  minimum-rust:
+    name: Minimum Rust 1.85.0 (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - run: cargo test --locked
+
   checks:
     runs-on: ubuntu-latest
     steps:
